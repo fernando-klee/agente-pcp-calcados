@@ -1,0 +1,13 @@
+/* PCP Calçados - estilos mínimos e seguros */
+
+/* Títulos um pouco maiores */
+h1, h2, h3 {
+    font-size: 1.15rem;
+}
+
+/* Bolhas de mensagem com bordas arredondadas */
+.cl-message-bubble,
+.cl-message-human-bubble,
+.cl-message-ai-bubble {
+    border-radius: 10px !important;
+}
