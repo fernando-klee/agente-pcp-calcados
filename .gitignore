@@ -16,4 +16,4 @@ data/*.db
 
 # Chainlit generated files
 .chainlit/files/
-.files/
+.files/.chainlit/translations/
