@@ -22,6 +22,46 @@ def _connect():
     return conn
 
 
+def _prazo_date(prazo_str: object) -> date | None:
+    """Converte string de prazo para date.
+
+    Suporta dois formatos:
+    - "%Y-%m-%d %H:%M:%S" (com hora)
+    - "%Y-%m-%d" (somente data)
+
+    Retorna None para:
+    - String vazia.
+    - Formato invalido.
+    - Valor None.
+    - Tipos inesperados.
+
+    Exemplos de uso:
+        >>> _prazo_date("2025-01-15 10:30:00")
+        date(2025, 1, 15)
+        >>> _prazo_date("2025-01-15")
+        date(2025, 1, 15)
+        >>> _prazo_date("")
+        None
+        >>> _prazo_date("invalido")
+        None
+        >>> _prazo_date(None)
+        None
+    """
+    if prazo_str is None:
+        return None
+    if not isinstance(prazo_str, str):
+        return None
+    if prazo_str.strip() == "":
+        return None
+    try:
+        return datetime.strptime(prazo_str, "%Y-%m-%d %H:%M:%S").date()
+    except ValueError:
+        try:
+            return datetime.strptime(prazo_str, "%Y-%m-%d").date()
+        except ValueError:
+            return None
+
+
 def descrever_tabelas() -> str:
     """Retorna os CREATE TABLE de sqlite_master ordenados por nome da tabela.
 
@@ -101,14 +141,6 @@ def _progresso_op(cur, op_id: int) -> int:
     return 0
 
 
-def _prazo_date(prazo_str: str) -> date:
-    """Converte string de prazo para date."""
-    try:
-        return datetime.strptime(prazo_str, "%Y-%m-%d %H:%M:%S").date()
-    except ValueError:
-        return datetime.strptime(prazo_str, "%Y-%m-%d").date()
-
-
 def resumo_ordens(status: str | None = None, atrasadas: bool = False) -> str:
     """Lista ordens de producao com informacoes de progresso e prazo.
 
@@ -148,17 +180,25 @@ def resumo_ordens(status: str | None = None, atrasadas: bool = False) -> str:
             progresso_pct = _progresso_op(cur, op_id)
             prazo_str = row["prazo"]
             prazo_d = _prazo_date(prazo_str)
-            dias_para_prazo = (prazo_d - hoje).days
 
-            if prazo_d < hoje and progresso_pct < 100:
-                status_calculado = "atrasada"
-            else:
+            if prazo_d is None:
+                # Data invalida: utiliza status armazenado e nao classifica como atrasada
+                dias_para_prazo = None
                 status_calculado = row["status"]
+            else:
+                dias_para_prazo = (prazo_d - hoje).days
+                if prazo_d < hoje and progresso_pct < 100:
+                    status_calculado = "atrasada"
+                else:
+                    status_calculado = row["status"]
 
             # Aplicar filtros
             if status is not None and row["status"] != status:
                 continue
-            if atrasadas and not (prazo_d < hoje and progresso_pct < 100):
+            if atrasadas and prazo_d is None:
+                # Pula OPs com data de prazo invalida na filtragem de atrasadas
+                continue
+            if atrasadas and not (prazo_d is not None and prazo_d < hoje and progresso_pct < 100):
                 continue
 
             ordens.append(
@@ -214,7 +254,7 @@ def _oee_etapa_logic(etapa: str, dias: int) -> dict:
         if not maquina_ids:
             return {"erro": "sem dados para a etapa " + etapa + " no período"}
 
-        # Paradas no período (somente paradas finalizadas)
+        # Paradas no periodo (somente paradas finalizadas)
         minutos_parada = 0.0
         placeholders = ",".join(["?"] * len(maquina_ids))
         cur.execute(
@@ -230,7 +270,7 @@ def _oee_etapa_logic(etapa: str, dias: int) -> dict:
             fim = datetime.strptime(p["fim"], "%Y-%m-%d %H:%M:%S")
             minutos_parada += (fim - inicio).total_seconds() / 60.0
 
-        # Apontamentos da etapa no período
+        # Apontamentos da etapa no periodo
         cur.execute(
             """
             SELECT a.quantidade_boa, a.refugo, a.retrabalho
@@ -311,7 +351,7 @@ def gargalos(dias: int = 7) -> str:
         - throughput_dia: soma quantidade_boa dos apontamentos / dias.
         - refugo_pct: refugo / (boa + refugo + retrabalho) * 100.
 
-    Retorna lista ordenada por WIM decrescente com ranking.
+    Retorna lista ordenada por WIP decrescente com ranking.
 
     Exemplo de uso:
         >>> gargalos()
@@ -515,6 +555,13 @@ def sugerir_sequenciamento(limite: int = 5) -> str:
         - "ok" se todos os materiais do BOM tem estoque suficiente.
         - "falta: <codigos>" caso contrario.
 
+    Todas as propostas (validas ou invalidas) retornam dicionario com exatamente
+    sete chaves: numero, modelo, prioridade, prazo, dias_para_prazo, motivo,
+    risco_material.
+
+    Ops com prazo invalido ficam no final da lista, com dias_para_prazo=None
+    e risco_material calculado normalmente do estoque.
+
     Exemplo de uso:
         >>> sugerir_sequenciamento()
         '{"proposta": [...], "aviso": "Proposta para aprovacao humana; ..."}'
@@ -529,7 +576,7 @@ def sugerir_sequenciamento(limite: int = 5) -> str:
 
         cur.execute(
             """
-            SELECT op.id, op.numero, m.nome AS modelo,
+            SELECT op.id, op.numero, m.nome AS modelo, op.modelo_id,
                    op.quantidade_planejada, op.prazo, op.prioridade
             FROM ordens_producao op
             JOIN modelos m ON op.modelo_id = m.id
@@ -538,24 +585,19 @@ def sugerir_sequenciamento(limite: int = 5) -> str:
         )
         ops = cur.fetchall()
 
+        # Processar TODAS as OPs para dicionarios consistentes com 7 chaves
         propostas = []
+
         for op in ops:
-            op_id = op["id"]
+            prazo_d = _prazo_date(op["prazo"])
             qtd_planejada = op["quantidade_planejada"]
+            modelo_id = op["modelo_id"]
 
             cur.execute(
-                "SELECT modelo_id FROM ordens_producao WHERE id = ?",
-                (op_id,),
-            )
-            modelo_id = cur.fetchone()["modelo_id"]
-
-            cur.execute(
-                """
-                SELECT m.codigo, m.estoque_atual, b.quantidade_por_par
+                '''SELECT m.codigo, m.estoque_atual, b.quantidade_por_par
                 FROM bom b
                 JOIN materiais m ON b.material_id = m.id
-                WHERE b.modelo_id = ?
-                """,
+                WHERE b.modelo_id = ?''',
                 (modelo_id,),
             )
             itens_bom = cur.fetchall()
@@ -571,35 +613,41 @@ def sugerir_sequenciamento(limite: int = 5) -> str:
             else:
                 risco_material = "ok"
 
-            prazo_str = op["prazo"]
-            prazo_d = _prazo_date(prazo_str)
-            dias_para_prazo = (prazo_d - hoje).days
+            if prazo_d is None:
+                # Prazo invalido: estrutura completa, dias_para_prazo=None
+                motivo = ("Material disponivel; prioridade e prazo nao validados, "
+                          "analise humana necessaria." if risco_material == "ok"
+                          else "Material insuficiente; prazo nao validado, analise humana necessaria.")
+            else:
+                # Prazo valido
+                dias_para_prazo = (prazo_d - hoje).days
+                if risco_material == "ok":
+                    motivo = "Material disponivel; prioridade e prazo adequados."
+                else:
+                    motivo = "Material insuficiente; revisar antes de sequenciar."
 
             propostas.append(
                 {
                     "numero": op["numero"],
                     "modelo": op["modelo"],
                     "prioridade": op["prioridade"],
-                    "prazo": prazo_str,
-                    "dias_para_prazo": dias_para_prazo,
-                    "motivo": "",
+                    "prazo": op["prazo"],
+                    "dias_para_prazo": None if prazo_d is None else (prazo_d - hoje).days,
+                    "motivo": motivo,
                     "risco_material": risco_material,
                 }
             )
 
+        # Ordenar usando a chave composta:
+        # (dias_para_prazo is None, -prioridade, dias_para_prazo se nao for None senao 0, risco_material != 'ok')
         propostas.sort(
-            key=lambda x: (-x["prioridade"], x["prazo"], x["risco_material"] != "ok")
+            key=lambda x: (
+                x["dias_para_prazo"] is None,
+                -x["prioridade"],
+                x["dias_para_prazo"] if x["dias_para_prazo"] is not None else 0,
+                x["risco_material"] != "ok",
+            )
         )
-
-        for p in propostas[:limite]:
-            if p["risco_material"] == "ok":
-                p["motivo"] = (
-                    "Material disponível; prioridade e prazo adequados."
-                )
-            else:
-                p["motivo"] = (
-                    "Material insuficiente; revisar antes de sequenciar."
-                )
 
         return json.dumps(
             {
@@ -623,7 +671,7 @@ def relatorio_producao(dias: int = 7) -> str:
         - ops_atrasadas: contagem e lista de numeros.
         - oee_por_etapa: OEE de cada etapa (logica interna).
         - gargalo_principal: etapa com maior WIP.
-        - top_motivos_refugo: top 3 motivos de refugo no período.
+        - top_motivos_refugo: top 3 motivos de refugo no periodo.
         - alertas_materiais: quantidade de alertas.
 
     Exemplo de uso:
@@ -649,8 +697,11 @@ def relatorio_producao(dias: int = 7) -> str:
         ops_atrasadas_numeros = []
         for op in ops:
             progresso_pct = _progresso_op(cur, op["id"])
-            prazo_d = _prazo_date(op["prazo"])
-            if prazo_d < hoje and progresso_pct < 100:
+            prazo_str = op["prazo"]
+            prazo_d = _prazo_date(prazo_str)
+
+            # So conta como atrasada se prazo for valido
+            if prazo_d is not None and prazo_d < hoje and progresso_pct < 100:
                 ops_atrasadas_numeros.append(op["numero"])
 
         # --- OEE por etapa (logica interna, nao subprocesso) ---
